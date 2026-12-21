@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+auth.json
+cookies.json
+session.json
+*.cookie
+.env
