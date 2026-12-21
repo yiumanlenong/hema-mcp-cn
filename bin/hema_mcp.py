@@ -31,6 +31,9 @@ GATEWAY = os.environ.get("HEMA_GATEWAY", "https://acs.m.taobao.com")
 APPKEY = "12574478"  # 盒马微信小程序 appKey（应用标识，公开逆向资料）
 STORE_JSON = "https://hema-infra-center.oss-cn-zhangjiakou.aliyuncs.com/lnc/store.json"
 COOKIE_FILE = os.path.expanduser("~/.hema-cn/cookies.json")
+MINI_GATEWAY = "https://acs.m.shyhhema.com"  # 微信小程序网关（2026-12-21 抓包实测）
+MINI_HEADERS_FILE = os.path.expanduser("~/.hema-cn/mini_headers.json")
+MINI_TTID = "wap_SG_HMHS_H5@hswxhmxs_iPhone_8.10.5"
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
       "AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0")
 DEFAULT_SHOP = os.environ.get("HEMA_SHOP_ID", "")
@@ -251,24 +254,102 @@ class Client:
                      "库存状态匿名不可靠（实测 -1/0），不要据此判断有无货。"),
         }
 
+    def _mini_headers(self) -> dict:
+        try:
+            with open(MINI_HEADERS_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        return {str(k): v for k, v in d.items() if isinstance(v, str)}
+
+    def _handshake_token(self, shop: str) -> None:
+        """先在淘宝网关匿名握手拿新鲜 _m_h5_tk，再复制到小程序网关域。
+
+        实测（2026-12-21）：小程序网关不下发 _m_h5_tk，旧 cookie 的
+        token 已过期判 FAIL_SYS_TOKEN_EMPTY；淘宝网关首发即下发新 token，
+        带它调小程序搜索接口 SUCCESS。"""
+        api = "mtop.wdk.lbs.location.shopapi.getshopdatainfo.applets"
+        try:
+            self.mtop(api, {"shopId": shop, "shopIds": shop,
+                            "source": "wechat",
+                            "terminal": "hesuan_wx_applet"})
+        except HemaError:
+            pass
+        for c in list(self.jar):
+            if c.name.startswith("_m_h5"):
+                self.jar.set_cookie(http.cookiejar.Cookie(
+                    0, c.name, c.value, None, False, ".shyhhema.com",
+                    True, True, "/", True, True, None, True, None, None,
+                    {}, False))
+
     def search_products(self, keyword: str, shop_id: str = "",
                         page: int = 1, page_size: int = 20,
-                        geo: str = "") -> dict:
-        shop = str(shop_id or DEFAULT_SHOP)
-        if not shop:
+                        geo: str = "", store_ids: str = "") -> dict:
+        stores = str(store_ids or shop_id or DEFAULT_SHOP)
+        if not stores:
             raise HemaError("SHOP_ID_REQUIRED",
-                            "需传 shop_id（数字门店 ID）或设 HEMA_SHOP_ID。")
-        api = "mtop.wdk.search.item"
-        j = self.mtop(api, {
-            "keyword": keyword, "q": keyword, "shopIds": shop,
-            "shopId": shop, "page": int(page), "pageSize": int(page_size),
-            "lbsInfo": json.dumps({"geoCode": geo or DEFAULT_GEO}),
-            "source": "wechat", "terminal": "hesuan_wx_applet"})
-        d = self.check(j, api)  # 匿名必抛 RGV587，登录 cookie 路径未验证
-        return {"keyword": keyword, "shopId": shop,
-                "login_cookie_used": self.login_cookie_loaded,
-                "raw_data": d,
-                "note": "搜索成功路径未经真实账号验证，raw_data 为接口原始返回。"}
+                            "需传 shop_id/store_ids（数字门店 ID，逗号分隔）"
+                            "或设 HEMA_SHOP_ID。")
+        first_shop = stores.split(",")[0].strip()
+        self._handshake_token(first_shop)
+        api = "mtop.wdk.search.item.applet"
+        data = {
+            "keyword": keyword, "storeIds": stores, "order": "",
+            "searchType": "mainSearch",
+            "pageParam": json.dumps({"index": max(0, int(page) - 1),
+                                     "pageSize": int(page_size)}),
+            "extParam": json.dumps(
+                {"scene_tag": "SG_WX_B2C_HESUAN_APPLETS",
+                 "scenarioGroup": "HM"}),
+            "clientType": "hema", "ttid": MINI_TTID,
+            "channelSource": "wechat", "source": "wechat",
+            "scenarioGroup": "HM", "terminal": "hesuan_wx_applet",
+            "orderTerminal": "hesuan_wx_applet",
+            "channelCode": "SG_WX_B2C_HESUAN_APPLETS"}
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        headers = {"User-Agent": UA, "Referer": "https://servicewechat.com/",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        mini = self._mini_headers()
+        headers.update(mini)
+        last = {}
+        for _ in range(2):
+            t = str(int(time.time() * 1000))
+            sign = hashlib.md5(
+                f"{self._token()}&{t}&{APPKEY}&{body}".encode()).hexdigest()
+            q = urllib.parse.urlencode({
+                "jsv": "2.4.12", "appKey": APPKEY, "t": t, "sign": sign,
+                "api": api, "v": "1.0", "type": "originaljson",
+                "ttid": MINI_TTID, "dataType": "json"})
+            req = urllib.request.Request(
+                f"{MINI_GATEWAY}/h5/{api}/1.0/?{q}",
+                data=("data=" + urllib.parse.quote(body)).encode(),
+                headers=headers)
+            try:
+                with self.opener.open(req, timeout=25) as r:
+                    raw = r.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", "replace")
+            except OSError as e:
+                raise HemaError("NETWORK", f"搜索请求网络失败：{e}") from e
+            try:
+                last = json.loads(raw)
+            except ValueError:
+                raise HemaError("NON_JSON", "搜索接口返回非 JSON") from None
+            ret = (last.get("ret") or [""])[0]
+            if "TOKEN" in ret.upper():
+                self._handshake_token(first_shop)
+                continue
+            break
+        d = self.check(last, api)
+        items = _extract_items(d)
+        return {"keyword": keyword, "storeIds": stores,
+                "mini_headers_used": bool(mini),
+                "count_returned": len(items), "items": items,
+                "note": ("微信小程序网关搜索（2026-12-21 真实账号验证）；"
+                         "需 ~/.hema-cn/mini_headers.json 小程序请求头，"
+                         "无此文件匿名会被风控。")}
 
     def new_products(self, shop_id: str = "", keyword: str = "新品",
                      page: int = 1, page_size: int = 20,
@@ -284,6 +365,44 @@ class Client:
         r["note"] = ("以关键词搜索冒充上新查询，结果不等于官方新品频道排序；"
                      + r.get("note", ""))
         return r
+
+
+
+def _extract_items(d: dict) -> list:
+    """提取搜索商品（2026-12-21 实测结构：serviceTitle/price(分)/serviceId）。"""
+    found = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            if o.get("serviceTitle") and o.get("price") is not None:
+                try:
+                    yuan = round(int(o["price"]) / 100, 2)
+                except (TypeError, ValueError):
+                    yuan = None
+                found.append({
+                    "itemId": str(o.get("serviceId") or ""),
+                    "title": o["serviceTitle"],
+                    "subtitle": o.get("subTitle"),
+                    "price_yuan": yuan,
+                    "unit": o.get("priceUnit") or o.get("saleUnit"),
+                    "shopId": o.get("shopId"),
+                    "stock": o.get("stock"),
+                    "image": o.get("mainImage")})
+                return
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(d)
+    seen, out = set(), []
+    for it in found:
+        k = (it["itemId"], it["title"])
+        if k not in seen:
+            seen.add(k)
+            out.append(it)
+    return out
 
 
 TOOLS = [
@@ -314,12 +433,12 @@ TOOLS = [
          "geo": {"type": "string", "description": "经度,纬度（门店级）"}},
          "required": ["item_id"]}},
     {"name": "search_products",
-     "description": "关键词搜索商品（匿名被风控 RGV587；导入登录 cookie 后重试，未验证）",
+     "description": "关键词搜索商品（微信小程序网关；需导入小程序请求头 mini_headers.json，2026-12-21 已验证）",
      "inputSchema": {"type": "object", "properties": {
          "keyword": {"type": "string"}, "shop_id": {"type": "string"},
          "page": {"type": "integer", "default": 1},
          "page_size": {"type": "integer", "default": 20},
-         "geo": {"type": "string"}},
+         "geo": {"type": "string"}, "store_ids": {"type": "string", "description": "逗号分隔数字门店 ID 串"}},
          "required": ["keyword"]}},
     {"name": "new_products",
      "description": "新品/上新查询（无匿名新品接口；等价关键词搜索，匿名被门控，如实报错）",
@@ -349,7 +468,7 @@ def main() -> None:
                 "protocolVersion": (req.get("params") or {}).get(
                     "protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "hema-mcp-cn", "version": "0.1.0"}}
+                "serverInfo": {"name": "custom.hema", "version": "0.1.0"}}
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
