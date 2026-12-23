@@ -60,43 +60,50 @@ python3 bin/hema_mcp.py
 `HEMA_GEO`（默认经纬度，`经度,纬度`，门店级即可，不要填精确住址）、
 `HEMA_GATEWAY`（网关，默认 `https://acs.m.taobao.com`）。
 
-## 登录态导入（可选，未经真实账号验证）
+## 小程序请求头导入与失效处理（搜索/新品必需）
 
-搜索/新品/分类下商品列表/会员价/库存都需登录态。若你能提供
-小程序/App 抓包得到的 cookie，可导入后让 `search_products`
-带登录态重试：
+搜索和新品走微信小程序网关，必须带小程序请求头，否则返回风控
+`RGV587_ERROR`。请求头存 `~/.hema-cn/mini_headers.json`（权限 0600，
+工具只读入内存、永不回显值），需要的字段：
+`sgcookie`、`bx-umidtoken`、`bx-ua`、`openId`、`unionId`、
+`wx-deviceId`、`wx-installId`、`wx-sessionId`、`mini-janus`、
+`x-tap`、`x-ticid`、`x-smallstc`、`x-i18n-language`、
+`Accept`、`Referer`、`User-Agent`、`content-type`。
 
-```bash
-python3 bin/import_cookie.py < cookie.txt
-# cookie.txt 内容为 "a=b; c=d" 字符串，或 {"cookies": {"a": "b"}} JSON
-```
+获取步骤（你本人操作，工具不代劳）：
 
-写入 `~/.hema-cn/cookies.json`（权限 0600），工具只读入内存、
-永不回显值。
+1. 手机装抓包工具（如 Stream），装并信任其 CA 证书
+   （iOS 还需在「证书信任设置」里开启完全信任）。
+2. 开始抓包，打开盒马微信小程序，选好配送门店，搜一个商品
+   （如「牛奶」），等结果出来后停抓包。
+3. 过滤 `search`，导出那几条请求的 HAR 文件；导不到搜索请求时，
+   任意一条 `acs.m.shyhhema.com` 请求（如日志上报）也可以，
+   请求头是同一套（2026-12-23 实测）。
+4. 从 HAR 里任一条盒马请求的请求头提取上列字段，写成 JSON 存到
+   `~/.hema-cn/mini_headers.json` 并设权限 0600；搜索请求参数
+   `data` 里的 `storeIds` 即数字 shopId，设为环境变量
+   `HEMA_SHOP_ID` 或每次调用时传。
+5. 提取完删除 HAR 原文件——它含完整登录凭证，不要外发、不要入库。
 
-抓包获取 cookie/shopId 的步骤（你本人操作，工具不代劳）：
+**请求头会过期**：2026-12-21 抓的请求头用了约 2 天，
+2026-12-23 上午搜索开始返回 `RGV587_ERROR`，按上面步骤重抓
+更新后立即恢复（单次观测，有效期可能随账号/设备不同）。
+所以搜索突然被风控时，先按此重抓，不要循环重试；
+重抓后仍失败，才是接口改版或出口被风控。
 
-1. 电脑装抓包工具（如 Charles/mitmproxy），手机 Wi-Fi 代理指向电脑，
-   手机装并信任抓包根证书（iOS 还需在「证书信任设置」里开启）。
-2. 打开盒马微信小程序，选好配送门店，搜一个商品。
-3. 在抓包记录里找 `acs.m.taobao.com` 的 `mtop.wdk.search.item` 请求：
-   其请求头 Cookie 即要导入的 cookie；请求参数 `data` 里的
-   `shopIds` 即数字 shopId。
-4. 把 Cookie 字符串存文件喂给上面的 `import_cookie.py`；
-   shopId 设为环境变量 `HEMA_SHOP_ID` 或每次调用时传。
-
-注意：小程序可能有证书钉扎（pinning，固定证书防抓包），
-抓不到时不要硬闯。
+注：淘宝 cookie 导入（`bin/import_cookie.py`）是早期路线，
+2026-12-21 实测新鲜全量 cookie 在工具出口仍被风控，
+不推荐再用；搜索请走上面的小程序请求头路线。
 
 ## 说明与限制（如实标注）
 
-- 未实测：导入登录态后搜索是否可通、cookie 有效期多久、
-  与手机端是否互踢。若仍返回 `RGV587_ERROR`，说明还缺风控参数，
-  不要循环重试。
+- 请求头有效期约 2 天（2026-12-21 至 12-23 单次观测）；
+  与手机端是否互踢未验证。若返回 `RGV587_ERROR`，
+  先按上文重抓请求头，不要循环重试。
 - 会员价匿名恒为 0、库存状态匿名不可靠，结果里已标注，
   不要据此下结论。
 - 订单查询未实现。
-- 凭证文件（`~/.hema-cn/cookies.json`）等同于登录态，
+- 凭证文件（`~/.hema-cn/mini_headers.json` 等）等同于登录态，
   不要提交到任何仓库、不要外发。
 - 请控制请求频率，仅用于查询公开商品信息。
 
