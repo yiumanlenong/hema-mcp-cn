@@ -5,14 +5,15 @@
 - 门店名录（官方 OSS 静态文件）、门店详情、分类树、商品详情可匿名调用。
 - 商品搜索 mtop.wdk.search.item 匿名被风控拦截（RGV587_ERROR），
   三个网关（acs.m.taobao.com / acs-m.freshippo.com / h5api.m.taobao.com）一致。
-  若用户导入登录态 cookie（~/.hema-cn/cookies.json，0600），搜索会带上它重试；
-  该路径未经真实账号验证，工具结果会如实标注。
+  搜索走微信小程序网关 + 导入的小程序请求头
+  （~/.hema-cn/mini_headers.json，0600，2026-12-21 实测解锁；
+  请求头约 2 天过期，失效重抓，见 README）。
 - 新品频道无已知的匿名接口；new_products 只做等价尝试并如实返回门控状态，
   不编造新品数据。
 
 只读边界：不下单、不加购、不领券、不改地址/收藏。唯一非只读是匿名握手
 拿 _m_h5_tk cookie（签名用），不涉及账号。
-凭证不写进代码/日志；cookie 文件只读入内存、永不回显。
+凭证不写进代码/日志；请求头文件只读入内存、永不回显。
 """
 from __future__ import annotations
 
@@ -30,7 +31,6 @@ import urllib.request
 GATEWAY = os.environ.get("HEMA_GATEWAY", "https://acs.m.taobao.com")
 APPKEY = "12574478"  # 盒马微信小程序 appKey（应用标识，公开逆向资料）
 STORE_JSON = "https://hema-infra-center.oss-cn-zhangjiakou.aliyuncs.com/lnc/store.json"
-COOKIE_FILE = os.path.expanduser("~/.hema-cn/cookies.json")
 MINI_GATEWAY = "https://acs.m.shyhhema.com"  # 微信小程序网关（2026-12-21 抓包实测）
 MINI_HEADERS_FILE = os.path.expanduser("~/.hema-cn/mini_headers.json")
 MINI_TTID = "wap_SG_HMHS_H5@hswxhmxs_iPhone_8.10.5"
@@ -52,30 +52,7 @@ class Client:
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.jar))
-        self.login_cookie_loaded = self._load_login_cookies()
         self._stores = None
-
-    def _load_login_cookies(self) -> bool:
-        """若用户导入过登录态 cookie 则载入；只记布尔，不回显值。"""
-        try:
-            with open(COOKIE_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError):
-            return False
-        cookies = data.get("cookies") if isinstance(data, dict) else None
-        if not isinstance(cookies, dict) or not cookies:
-            return False
-        for name, value in cookies.items():
-            if not isinstance(value, str) or not value:
-                continue
-            c = http.cookiejar.Cookie(
-                version=0, name=str(name), value=value, port=None,
-                port_specified=False, domain=".taobao.com",
-                domain_specified=True, domain_initial_dot=True, path="/",
-                path_specified=True, secure=True, expires=None, discard=True,
-                comment=None, comment_url=None, rest={}, rfc2109=False)
-            self.jar.set_cookie(c)
-        return True
 
     def _token(self) -> str:
         for c in self.jar:
@@ -127,23 +104,23 @@ class Client:
             raise HemaError(
                 "RGV587_ERROR",
                 f"{api} 被盒马风控拦截（{ret}）。匿名搜索已实测必现；"
-                "需要登录态 cookie 导入后重试（见 CONNECTOR.md），"
-                "且导入后是否可通未经真实账号验证。")
+                "搜索需导入小程序请求头，请求头约 2 天过期，"
+                "失效时按 README 重抓更新，不要循环重试。")
         raise HemaError(ret.split("::")[0] or "UNKNOWN", f"{api} 返回：{ret}")
 
     # ---- 工具实现 ----
     def auth_status(self) -> dict:
+        headers_present = os.path.exists(MINI_HEADERS_FILE)
         return {
-            "mode": "login_cookie_imported" if self.login_cookie_loaded
-                    else "anonymous",
-            "login_cookie_file": COOKIE_FILE,
-            "login_cookie_present": self.login_cookie_loaded,
+            "mode": "mini_headers_imported" if headers_present else "anonymous",
+            "mini_headers_file": MINI_HEADERS_FILE,
+            "mini_headers_present": headers_present,
             "anonymous_verified": ["list_stores", "shop_info", "categories",
                                    "get_product"],
             "gated_anonymous": ["search_products", "new_products"],
-            "note": ("匿名可查门店/分类/商品详情；搜索与新品列表匿名被风控"
-                     "（RGV587_ERROR，2026-12-21 实测）。导入登录态 cookie 后"
-                     "搜索会带 cookie 重试，但未经真实账号验证，不保证可通。"),
+            "note": ("匿名可查门店/分类/商品详情；搜索与新品走微信小程序"
+                     "网关，需导入小程序请求头（约 2 天过期，失效重抓，"
+                     "见 README）。"),
             "default_shop_id": DEFAULT_SHOP or None,
             "default_geo_configured": bool(DEFAULT_GEO),
         }
@@ -407,7 +384,7 @@ def _extract_items(d: dict) -> list:
 
 TOOLS = [
     {"name": "auth_status",
-     "description": "查看当前模式（匿名/已导入登录 cookie）与各工具门控状态",
+     "description": "查看当前模式（匿名/已导入小程序请求头）与各工具门控状态",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_stores",
      "description": "按城市/区县/业态查盒马门店名录（官方静态名录，匿名）",
